@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:math' as math;
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -331,6 +332,12 @@ class _EditorHomePageState extends State<EditorHomePage> {
 
   bool shiftActive = false;
   int? dragStartLine;
+  // 'off', 'left', 'right'
+  String oneHandMode = 'off';
+  Offset? fabPos;
+  bool fabMenuOpen = false;
+  double innerRingAngle = 0.0;
+  double outerRingAngle = 0.0;
   String? clipboardFilePath;
   bool clipboardIsCut = false;
 
@@ -359,6 +366,7 @@ class _EditorHomePageState extends State<EditorHomePage> {
       recentFolders = prefs.getStringList('recent_folders') ?? [];
       editorFontSize = prefs.getDouble('font_size') ?? 14;
       wordWrap = prefs.getBool('word_wrap') ?? false;
+      oneHandMode = prefs.getString('one_hand_mode') ?? 'off';
     });
   }
 
@@ -367,6 +375,7 @@ class _EditorHomePageState extends State<EditorHomePage> {
     await prefs.setStringList('recent_folders', recentFolders);
     await prefs.setDouble('font_size', editorFontSize);
     await prefs.setBool('word_wrap', wordWrap);
+    await prefs.setString('one_hand_mode', oneHandMode);
   }
 
   Future<void> _ensureStoragePermission() async {
@@ -655,34 +664,177 @@ class _EditorHomePageState extends State<EditorHomePage> {
     return results;
   }
 
-  void _jumpToMatch(int delta) {
+  void _scrollToMatchIndex(int matchStartOffset) {
+    final tab = activeTab;
+    if (tab == null || !verticalScroll.hasClients) return;
+
+    final exactLineHeight = _measureLineHeight();
+    final textBefore = tab.controller.text.substring(0, matchStartOffset);
+    final lineIndex = '\n'.allMatches(textBefore).length;
+
+    double yOffset = 12.0; // sesuai padding top: 12
+    if (!wordWrap) {
+      yOffset += lineIndex * exactLineHeight;
+    } else {
+      final lines = tab.controller.text.split('\n');
+      final gutterWidth =
+          (lines.length.toString().length * 9.0 + 18.0).clamp(38.0, 72.0);
+      final screenW = MediaQuery.of(context).size.width -
+          (showExplorer ? 240.0 : 0.0);
+      final textAreaWidth =
+          (screenW - gutterWidth - 24.0).clamp(50.0, 10000.0);
+      final style = TextStyle(
+        fontFamily: 'monospace',
+        fontSize: editorFontSize,
+        height: 1.45,
+      );
+      for (int i = 0; i < lineIndex && i < lines.length; i++) {
+        if (lines[i].isEmpty) {
+          yOffset += exactLineHeight;
+        } else {
+          final tp = TextPainter(
+            text: TextSpan(text: lines[i], style: style),
+            textDirection: TextDirection.ltr,
+            textScaler: MediaQuery.of(context).textScaler,
+          )..layout(maxWidth: textAreaWidth);
+          final vLines = tp.computeLineMetrics().length;
+          yOffset += (vLines < 1 ? 1 : vLines) * exactLineHeight;
+        }
+      }
+    }
+
+    // Tempatkan tepat di tengah area pandang (viewport)
+    final viewportHeight = verticalScroll.position.viewportDimension;
+    final targetOffset =
+        yOffset - (viewportHeight / 2) + (exactLineHeight / 2);
+
+    verticalScroll.animateTo(
+      targetOffset.clamp(0.0, verticalScroll.position.maxScrollExtent),
+      duration: const Duration(milliseconds: 180),
+      curve: Curves.easeOut,
+    );
+  }
+
+  void _jumpToMatch(int delta, {bool resetToFirst = false}) {
     final tab = activeTab;
     if (tab == null) return;
     final matches = _findMatches(tab.controller.text, findCtrl.text);
     if (matches.isEmpty) return;
     setState(() {
-      currentMatchIdx = (currentMatchIdx + delta) % matches.length;
-      if (currentMatchIdx < 0) currentMatchIdx += matches.length;
+      if (resetToFirst) {
+        currentMatchIdx = 0;
+      } else {
+        currentMatchIdx = (currentMatchIdx + delta) % matches.length;
+        if (currentMatchIdx < 0) currentMatchIdx += matches.length;
+      }
       final m = matches[currentMatchIdx];
       tab.controller.selection =
           TextSelection(baseOffset: m.start, extentOffset: m.end);
     });
 
-    // Pastikan sorotan terlihat dengan memberi fokus ke editor (keyboard tetap aman jika mode baca aktif)
-    editorFocus.requestFocus();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _scrollToMatchIndex(matches[currentMatchIdx].start);
+    });
+  }
 
-    // Estimasi auto-scroll vertikal ke baris tempat hasil ditemukan
-    final textBefore = tab.controller.text.substring(0, matches[currentMatchIdx].start);
-    final lineIndex = '\n'.allMatches(textBefore).length;
-    final lineHeight = editorFontSize * 1.45;
-    final targetOffset = (lineIndex * lineHeight) - 80;
-    if (verticalScroll.hasClients) {
-      verticalScroll.animateTo(
-        targetOffset.clamp(0.0, verticalScroll.position.maxScrollExtent),
-        duration: const Duration(milliseconds: 180),
-        curve: Curves.easeOut,
-      );
+  static const String _geminiPatchPrompt = '''
+Berikan semua perubahan kode dalam SATU blok teks menggunakan format delimiter berikut (tanpa tambahan teks di dalam blok FIND/REPLACE, dan pastikan teks FIND persis sama dengan kode asli termasuk spasi/indentasi):
+
+<<<FIND>>>
+(potongan kode lama yang ingin diganti)
+<<<REPLACE>>>
+(potongan kode baru penggantinya)
+<<<END>>>
+
+Jika ada lebih dari satu perubahan, ulangi blok <<<FIND>>> ... <<<REPLACE>>> ... <<<END>>> secara berurutan.
+''';
+
+  Future<void> _copyGeminiPatchPrompt() async {
+    await Clipboard.setData(const ClipboardData(text: _geminiPatchPrompt));
+    if (!mounted) return;
+    setState(() => statusMsg = 'Prompt Gemini disalin!');
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('Prompt format patch disalin. Tinggal paste ke Gemini!'),
+        duration: Duration(seconds: 2),
+      ),
+    );
+  }
+
+  Future<void> _applyPatchFromClipboard() async {
+    final tab = activeTab;
+    if (tab == null) {
+      setState(() => statusMsg = 'Buka file dulu sebelum Apply Patch');
+      return;
     }
+
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    final raw = data?.text ?? '';
+    if (raw.isEmpty || !raw.contains('<<<FIND>>>')) {
+      setState(() => statusMsg = 'Clipboard tidak berisi format <<<FIND>>>');
+      return;
+    }
+
+    final regex = RegExp(
+      r'<<<FIND>>>\r?\n([\s\S]*?)\r?\n<<<REPLACE>>>\r?\n([\s\S]*?)\r?\n<<<END>>>',
+    );
+    final matches = regex.allMatches(raw).toList();
+    if (matches.isEmpty) {
+      setState(() => statusMsg = 'Format patch tidak lengkap / salah');
+      return;
+    }
+
+    String updated = tab.controller.text;
+    int applied = 0;
+    int failed = 0;
+
+    for (final m in matches) {
+      final findText = m.group(1) ?? '';
+      final replaceText = m.group(2) ?? '';
+      if (findText.isEmpty) continue;
+
+      if (updated.contains(findText)) {
+        updated = updated.replaceFirst(findText, replaceText);
+        applied++;
+      } else {
+        // Coba samakan newline CRLF <-> LF jika gagal cocok
+        final normFind = findText.replaceAll('\r\n', '\n');
+        final normUpdated = updated.replaceAll('\r\n', '\n');
+        if (normUpdated.contains(normFind)) {
+          updated = normUpdated.replaceFirst(
+            normFind,
+            replaceText.replaceAll('\r\n', '\n'),
+          );
+          applied++;
+        } else {
+          failed++;
+        }
+      }
+    }
+
+    if (applied > 0) {
+      _pushUndo(tab, tab.controller.text);
+      setState(() {
+        tab.controller.text = updated;
+        tab.isDirty = updated != tab.lastSavedText;
+        statusMsg = 'Patch: $applied ok${failed > 0 ? ', $failed gagal' : ''}';
+      });
+    } else {
+      setState(() => statusMsg = 'Patch gagal: 0/$failed cocok');
+    }
+
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          applied > 0
+              ? 'Berhasil menerapkan $applied/${matches.length} patch'
+                  '${failed > 0 ? ' ($failed tidak ditemukan)' : ''}.'
+              : 'Tidak ada blok <<<FIND>>> yang cocok dengan file aktif.',
+        ),
+        duration: const Duration(seconds: 3),
+      ),
+    );
   }
 
   void _closeTab(int idx) {
@@ -1133,6 +1285,30 @@ class _EditorHomePageState extends State<EditorHomePage> {
                   setState(() => keyboardLocked = v ?? false);
                 },
               ),
+              const Divider(height: 16, color: Colors.white24),
+              Row(
+                children: [
+                  const Text('Mode 1 Tangan:', style: TextStyle(fontSize: 13)),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: DropdownButton<String>(
+                      isExpanded: true,
+                      value: oneHandMode,
+                      items: const [
+                        DropdownMenuItem(value: 'off', child: Text('Normal (Atas)')),
+                        DropdownMenuItem(value: 'right', child: Text('Tangan Kanan (Bawah Kanan)')),
+                        DropdownMenuItem(value: 'left', child: Text('Tangan Kiri (Bawah Kiri)')),
+                      ],
+                      onChanged: (v) {
+                        if (v == null) return;
+                        setDlgState(() => oneHandMode = v);
+                        setState(() => oneHandMode = v);
+                        _savePrefs();
+                      },
+                    ),
+                  ),
+                ],
+              ),
               const Divider(height: 24, color: Colors.white24),
               const Align(
                 alignment: Alignment.centerLeft,
@@ -1246,9 +1422,424 @@ class _EditorHomePageState extends State<EditorHomePage> {
     );
   }
 
+    Widget _compactIconBtn({
+    required IconData icon,
+    required String tooltip,
+    required VoidCallback? onPressed,
+    Color? color,
+    double size = 18,
+  }) {
+    return SizedBox(
+      width: 32,
+      height: 30,
+      child: IconButton(
+        padding: EdgeInsets.zero,
+        constraints: const BoxConstraints(),
+        icon: Icon(icon, size: size, color: color ?? Colors.white70),
+        tooltip: tooltip,
+        onPressed: onPressed,
+      ),
+    );
+  }
+
+  void _cycleOneHandMode() {
+    setState(() {
+      if (oneHandMode == 'off') {
+        oneHandMode = 'right';
+        fabMenuOpen = false;
+        statusMsg = 'Mode 1 Tangan: Floating Aktif';
+      } else {
+        oneHandMode = 'off';
+        fabMenuOpen = false;
+        statusMsg = 'Mode Normal (Atas)';
+      }
+    });
+    _savePrefs();
+  }
+
+  Widget _buildFloatingRadialMenu(BoxConstraints constraints) {
+    const double fabSize = 52;
+    const double itemSize = 38;
+    const double innerRadius = 70;
+    const double outerRadius = 122;
+
+    final maxX = (constraints.maxWidth - fabSize).clamp(0.0, 10000.0);
+    final maxY = (constraints.maxHeight - fabSize).clamp(0.0, 10000.0);
+
+    // Posisi awal di kanan bawah
+    final pos = fabPos ?? Offset(maxX - 16, maxY - 24);
+    final centerX = pos.dx + fabSize / 2;
+    final centerY = pos.dy + fabSize / 2;
+    final center = Offset(centerX, centerY);
+
+    // Lingkaran DALAM = mewakili Toolbar Atas
+    final innerItems = [
+      (Icons.view_sidebar_outlined, 'Explorer',
+          () => setState(() => showExplorer = !showExplorer)),
+      (Icons.folder_open, 'Buka Folder', _pickFolder),
+      (Icons.save_outlined, 'Save', () {
+        if (activeTabIndex != null) _saveTab(activeTabIndex!);
+      }),
+      (Icons.save_as_outlined, 'Save All', _saveAll),
+      (Icons.close, 'Close Tab', () {
+        if (activeTabIndex != null) _closeTab(activeTabIndex!);
+      }),
+      (Icons.search, 'Find', () => setState(() => showFind = !showFind)),
+      (Icons.auto_awesome_outlined, 'Copy Prompt Gemini',
+          _copyGeminiPatchPrompt),
+      (Icons.playlist_add_check_rounded, 'Apply Patch',
+          _applyPatchFromClipboard),
+      (Icons.settings_outlined, 'Settings', _showSettingsDialog),
+      (Icons.close_fullscreen, 'Mode Normal', _cycleOneHandMode),
+    ];
+
+    // Lingkaran LUAR = mewakili Toolbar Bawah
+    final outerItems = [
+      (keyboardLocked ? Icons.lock : Icons.lock_open, 'Kunci Keyboard', () {
+        setState(() => keyboardLocked = !keyboardLocked);
+        if (keyboardLocked) FocusScope.of(context).unfocus();
+      }),
+      (Icons.undo, 'Undo', _undo),
+      (Icons.redo, 'Redo', _redo),
+      (Icons.content_copy, 'Copy', () {
+        final tab = activeTab;
+        if (tab == null) return;
+        final sel = tab.controller.selection;
+        if (sel.isValid && !sel.isCollapsed) {
+          Clipboard.setData(
+              ClipboardData(text: sel.textInside(tab.controller.text)));
+          setState(() => statusMsg = 'Disalin');
+        }
+      }),
+      (Icons.content_paste, 'Paste', () async {
+        final data = await Clipboard.getData(Clipboard.kTextPlain);
+        if (data?.text != null) _insertText(data!.text!);
+      }),
+      (Icons.select_all, 'Select All', () {
+        final tab = activeTab;
+        if (tab == null) return;
+        tab.controller.selection = TextSelection(
+          baseOffset: 0,
+          extentOffset: tab.controller.text.length,
+        );
+      }),
+      (Icons.keyboard_tab, 'Tab', () => _insertText('    ')),
+      (Icons.keyboard_arrow_left, 'Kiri', () => _moveCursor('left')),
+      (Icons.keyboard_arrow_down, 'Bawah', () => _moveCursor('down')),
+      (Icons.keyboard_arrow_up, 'Atas', () => _moveCursor('up')),
+      (Icons.keyboard_arrow_right, 'Kanan', () => _moveCursor('right')),
+    ];
+
+    void onRotatePan(DragUpdateDetails details, bool isInner) {
+      final p1 = details.localPosition - details.delta - center;
+      final p2 = details.localPosition - center;
+      final a1 = math.atan2(p1.dy, p1.dx);
+      final a2 = math.atan2(p2.dy, p2.dx);
+      final delta = a2 - a1;
+      setState(() {
+        if (isInner) {
+          innerRingAngle += delta;
+        } else {
+          outerRingAngle += delta;
+        }
+      });
+    }
+
+    Widget buildRingTrack(double radius, Color borderColor, Color fillColor) {
+      return Positioned(
+        left: centerX - radius,
+        top: centerY - radius,
+        child: IgnorePointer(
+          child: Container(
+            width: radius * 2,
+            height: radius * 2,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: fillColor,
+              border: Border.all(color: borderColor, width: 1.5),
+            ),
+          ),
+        ),
+      );
+    }
+
+    Widget buildRingItem({
+      required IconData icon,
+      required String tooltip,
+      required VoidCallback onTap,
+      required double x,
+      required double y,
+      required Color bgColor,
+      required Color borderColor,
+      required bool isInner,
+    }) {
+      return Positioned(
+        left: x - itemSize / 2,
+        top: y - itemSize / 2,
+        child: GestureDetector(
+          onPanUpdate: (d) {
+            final pLocal = Offset(x, y) + d.localPosition - Offset(itemSize / 2, itemSize / 2);
+            final p1 = pLocal - d.delta - center;
+            final p2 = pLocal - center;
+            final delta = math.atan2(p2.dy, p2.dx) - math.atan2(p1.dy, p1.dx);
+            setState(() {
+              if (isInner) {
+                innerRingAngle += delta;
+              } else {
+                outerRingAngle += delta;
+              }
+            });
+          },
+          child: Material(
+            color: bgColor,
+            shape: CircleBorder(
+              side: BorderSide(color: borderColor, width: 1.4),
+            ),
+            elevation: 4,
+            child: InkWell(
+              customBorder: const CircleBorder(),
+              onTap: () {
+                setState(() => fabMenuOpen = false);
+                onTap();
+              },
+              child: Tooltip(
+                message: tooltip,
+                child: SizedBox(
+                  width: itemSize,
+                  height: itemSize,
+                  child: Icon(icon, size: 18, color: Colors.white),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    final children = <Widget>[];
+
+    if (fabMenuOpen) {
+      // Area sentuh latar belakang untuk menutup menu & memutar cincin dengan geser
+      children.add(
+        Positioned.fill(
+          child: GestureDetector(
+            behavior: HitTestBehavior.translucent,
+            onTap: () => setState(() => fabMenuOpen = false),
+            onPanUpdate: (details) {
+              final dist = (details.localPosition - center).distance;
+              if (dist >= 40 && dist < 96) {
+                onRotatePan(details, true); // putar lingkaran dalam
+              } else if (dist >= 96 && dist <= 165) {
+                onRotatePan(details, false); // putar lingkaran luar
+              }
+            },
+            child: Container(color: Colors.black38),
+          ),
+        ),
+      );
+
+      // Jalur cincin solid tanpa gradien agar 2 toolbar terlihat jelas terpisah
+      children.add(buildRingTrack(
+        outerRadius,
+        const Color(0xFF5A5A5E),
+        const Color(0x331E1E1E),
+      ));
+      children.add(buildRingTrack(
+        innerRadius,
+        const Color(0xFF007ACC),
+        const Color(0x44003A63),
+      ));
+
+      // Garis pembatas radial di sebelah kiri (sebelum) ikon urutan pertama (i == 0)
+      Widget buildStartDivider({
+        required double radius,
+        required double itemCount,
+        required double ringAngle,
+        required Color color,
+      }) {
+        // Sudut tengah antara ikon terakhir (itemCount - 1) dan ikon pertama (0)
+        final halfStep = math.pi / itemCount;
+        final dividerAngle = ringAngle - halfStep;
+        final dx = centerX + radius * math.cos(dividerAngle);
+        final dy = centerY + radius * math.sin(dividerAngle);
+        const double lineLength = 34;
+        const double lineThickness = 2.5;
+
+        return Positioned(
+          left: dx - lineLength / 2,
+          top: dy - lineThickness / 2,
+          child: IgnorePointer(
+            child: Transform.rotate(
+              angle: dividerAngle,
+              child: Container(
+                width: lineLength,
+                height: lineThickness,
+                decoration: BoxDecoration(
+                  color: color,
+                  borderRadius: BorderRadius.circular(2),
+                  boxShadow: [
+                    BoxShadow(
+                      color: color.withValues(alpha: 0.6),
+                      blurRadius: 4,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+      }
+
+      children.add(buildStartDivider(
+        radius: innerRadius,
+        itemCount: innerItems.length.toDouble(),
+        ringAngle: innerRingAngle,
+        color: const Color(0xFF4FC3F7),
+      ));
+      children.add(buildStartDivider(
+        radius: outerRadius,
+        itemCount: outerItems.length.toDouble(),
+        ringAngle: outerRingAngle,
+        color: const Color(0xFFFFCA28),
+      ));
+
+      // Lingkaran Dalam (Toolbar Atas)
+      for (int i = 0; i < innerItems.length; i++) {
+        final angle = (2 * math.pi * i / innerItems.length) + innerRingAngle;
+        final item = innerItems[i];
+        children.add(
+          buildRingItem(
+            icon: item.$1,
+            tooltip: item.$2,
+            onTap: item.$3,
+            x: centerX + innerRadius * math.cos(angle),
+            y: centerY + innerRadius * math.sin(angle),
+            bgColor: const Color(0xFF0E4F7D),
+            borderColor: const Color(0xFF3DA2E8),
+            isInner: true,
+          ),
+        );
+      }
+
+      // Lingkaran Luar (Toolbar Bawah)
+      for (int i = 0; i < outerItems.length; i++) {
+        final angle = (2 * math.pi * i / outerItems.length) + outerRingAngle;
+        final item = outerItems[i];
+        children.add(
+          buildRingItem(
+            icon: item.$1,
+            tooltip: item.$2,
+            onTap: item.$3,
+            x: centerX + outerRadius * math.cos(angle),
+            y: centerY + outerRadius * math.sin(angle),
+            bgColor: const Color(0xFF2D2D30),
+            borderColor: const Color(0xFF8A8A8E),
+            isInner: false,
+          ),
+        );
+      }
+    }
+
+    // Kotak Find/Replace mengambang dekat tombol lingkaran saat Mode 1 Tangan aktif
+    if (showFind) {
+      const double panelMargin = 8;
+      final double panelWidth =
+          (constraints.maxWidth - panelMargin * 2).clamp(240.0, 380.0);
+      final double estimatedPanelHeight = showReplace ? 96.0 : 52.0;
+
+      // Sejajarkan secara horizontal dengan tombol lingkaran (tetap di dalam layar)
+      final double panelLeft = (centerX - panelWidth / 2)
+          .clamp(panelMargin, constraints.maxWidth - panelWidth - panelMargin);
+
+      // Taruh di atas tombol lingkaran; jika ruang atas sempit, pindah ke bawahnya
+      final double gapAbove = fabMenuOpen ? outerRadius + 16 : fabSize / 2 + 10;
+      double panelTop = centerY - gapAbove - estimatedPanelHeight;
+      if (panelTop < panelMargin) {
+        panelTop = (centerY + gapAbove).clamp(
+          panelMargin,
+          constraints.maxHeight - estimatedPanelHeight - panelMargin,
+        );
+      }
+
+      children.add(
+        Positioned(
+          left: panelLeft,
+          top: panelTop,
+          width: panelWidth,
+          child: Material(
+            elevation: 8,
+            borderRadius: BorderRadius.circular(10),
+            color: const Color(0xFF252526),
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(10),
+              child: Container(
+                decoration: BoxDecoration(
+                  border: Border.all(
+                    color: const Color(0xFF007ACC),
+                    width: 1.2,
+                  ),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: _findReplaceBar(),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    // Tombol utama lingkaran yang bisa di-drag & drop bebas
+    children.add(
+      Positioned(
+        left: pos.dx.clamp(0.0, maxX),
+        top: pos.dy.clamp(0.0, maxY),
+        child: GestureDetector(
+          onPanUpdate: (details) {
+            setState(() {
+              final cur = fabPos ?? pos;
+              fabPos = Offset(
+                (cur.dx + details.delta.dx).clamp(0.0, maxX),
+                (cur.dy + details.delta.dy).clamp(0.0, maxY),
+              );
+            });
+          },
+          onTap: () => setState(() => fabMenuOpen = !fabMenuOpen),
+          child: Container(
+            width: fabSize,
+            height: fabSize,
+            decoration: BoxDecoration(
+              color: fabMenuOpen
+                  ? const Color(0xFFE53935)
+                  : const Color(0xFF007ACC),
+              shape: BoxShape.circle,
+              boxShadow: const [
+                BoxShadow(
+                  color: Colors.black45,
+                  blurRadius: 10,
+                  offset: Offset(0, 4),
+                ),
+              ],
+              border: Border.all(color: Colors.white24, width: 1.5),
+            ),
+            child: Icon(
+              fabMenuOpen ? Icons.close : Icons.apps_rounded,
+              color: Colors.white,
+              size: 26,
+            ),
+          ),
+        ),
+      ),
+    );
+
+    return Stack(children: children);
+  }
+
   Widget _topBar() {
+    final isOneHandRight = oneHandMode == 'right';
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+      width: double.infinity,
+      alignment: isOneHandRight ? Alignment.centerRight : Alignment.centerLeft,
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
       decoration: const BoxDecoration(
         color: Color(0xFF2D2D30),
         border: Border(bottom: BorderSide(color: Color(0xFF3C3C3C), width: 1)),
@@ -1256,6 +1847,7 @@ class _EditorHomePageState extends State<EditorHomePage> {
       child: SingleChildScrollView(
         scrollDirection: Axis.horizontal,
         child: Row(
+          mainAxisSize: MainAxisSize.min,
           children: [
             // Grup 1: Navigasi & Folder
             IconButton(
@@ -1302,13 +1894,6 @@ class _EditorHomePageState extends State<EditorHomePage> {
               onPressed: _saveAll,
             ),
             IconButton(
-              icon: const Icon(Icons.share_outlined),
-              tooltip: 'Share File Aktif',
-              onPressed: activeTab != null
-                  ? () => _shareFile(activeTab!.path)
-                  : null,
-            ),
-            IconButton(
               icon: const Icon(Icons.close),
               tooltip: 'Close Tab',
               onPressed: activeTabIndex != null
@@ -1316,12 +1901,38 @@ class _EditorHomePageState extends State<EditorHomePage> {
                   : null,
             ),
             _toolbarDivider(),
-            // Grup 3: Pencarian & Pengaturan
+            // Grup 3: Pencarian, Mode 1 Tangan & Pengaturan
             IconButton(
               icon: const Icon(Icons.search),
               tooltip: 'Find / Replace',
               color: showFind ? const Color(0xFF007ACC) : Colors.white70,
               onPressed: () => setState(() => showFind = !showFind),
+            ),
+            IconButton(
+              icon: const Icon(Icons.auto_awesome_outlined),
+              tooltip: 'Copy Prompt Patch untuk Gemini',
+              color: const Color(0xFF4FC3F7),
+              onPressed: _copyGeminiPatchPrompt,
+            ),
+            IconButton(
+              icon: const Icon(Icons.playlist_add_check_rounded),
+              tooltip: 'Apply Patch (<<<FIND>>>) dari Clipboard',
+              color: const Color(0xFF81C784),
+              onPressed: _applyPatchFromClipboard,
+            ),
+            IconButton(
+              icon: Icon(
+                oneHandMode == 'right'
+                    ? Icons.align_horizontal_right
+                    : oneHandMode == 'left'
+                        ? Icons.align_horizontal_left
+                        : Icons.pan_tool_alt_outlined,
+              ),
+              tooltip: 'Mode 1 Tangan (Off / Kanan / Kiri)',
+              color: oneHandMode != 'off'
+                  ? const Color(0xFF007ACC)
+                  : Colors.white70,
+              onPressed: _cycleOneHandMode,
             ),
             IconButton(
               icon: const Icon(Icons.settings_outlined),
@@ -1341,6 +1952,7 @@ class _EditorHomePageState extends State<EditorHomePage> {
   }
 
   Widget _bottomBar() {
+    final isOneHandRight = oneHandMode == 'right';
     Widget modBtn(String label, bool active, VoidCallback onTap) {
       return Padding(
         padding: const EdgeInsets.symmetric(horizontal: 2),
@@ -1349,28 +1961,34 @@ class _EditorHomePageState extends State<EditorHomePage> {
             backgroundColor:
                 active ? const Color(0xFF007ACC) : const Color(0xFF333337),
             foregroundColor: Colors.white,
-            minimumSize: const Size(44, 36),
-            padding: const EdgeInsets.symmetric(horizontal: 8),
+            minimumSize: const Size(38, 26),
+            padding: const EdgeInsets.symmetric(horizontal: 6),
           ),
           onPressed: onTap,
-          child: Text(label, style: const TextStyle(fontSize: 11)),
+          child: Text(label, style: const TextStyle(fontSize: 10)),
         ),
       );
     }
 
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+      width: double.infinity,
+      alignment: isOneHandRight ? Alignment.centerRight : Alignment.centerLeft,
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
       decoration: const BoxDecoration(
         color: Color(0xFF252526),
-        border: Border(top: BorderSide(color: Color(0xFF3C3C3C), width: 1)),
+        border: Border(
+          bottom: BorderSide(color: Color(0xFF3C3C3C), width: 1),
+          top: BorderSide(color: Color(0xFF3C3C3C), width: 1),
+        ),
       ),
       child: SingleChildScrollView(
         scrollDirection: Axis.horizontal,
         child: Row(
+          mainAxisSize: MainAxisSize.min,
           children: [
             // Grup 1: Mode Baca & Shift
-            IconButton(
-              icon: Icon(keyboardLocked ? Icons.lock : Icons.lock_open),
+            _compactIconBtn(
+              icon: keyboardLocked ? Icons.lock : Icons.lock_open,
               color: keyboardLocked ? const Color(0xFF007ACC) : Colors.white70,
               tooltip: 'Kunci Keyboard (Mode Baca)',
               onPressed: () {
@@ -1382,12 +2000,21 @@ class _EditorHomePageState extends State<EditorHomePage> {
                 () => setState(() => shiftActive = !shiftActive)),
             _toolbarDivider(),
             // Grup 2: Riwayat Edit
-            IconButton(icon: const Icon(Icons.undo), onPressed: _undo),
-            IconButton(icon: const Icon(Icons.redo), onPressed: _redo),
+            _compactIconBtn(
+              icon: Icons.undo,
+              tooltip: 'Undo',
+              onPressed: _undo,
+            ),
+            _compactIconBtn(
+              icon: Icons.redo,
+              tooltip: 'Redo',
+              onPressed: _redo,
+            ),
             _toolbarDivider(),
             // Grup 3: Clipboard & Seleksi
-            IconButton(
-              icon: const Icon(Icons.content_copy),
+            _compactIconBtn(
+              icon: Icons.content_copy,
+              tooltip: 'Copy',
               onPressed: () {
                 final tab = activeTab;
                 if (tab == null) return;
@@ -1400,15 +2027,17 @@ class _EditorHomePageState extends State<EditorHomePage> {
                 }
               },
             ),
-            IconButton(
-              icon: const Icon(Icons.content_paste),
+            _compactIconBtn(
+              icon: Icons.content_paste,
+              tooltip: 'Paste',
               onPressed: () async {
                 final data = await Clipboard.getData(Clipboard.kTextPlain);
                 if (data?.text != null) _insertText(data!.text!);
               },
             ),
-            IconButton(
-              icon: const Icon(Icons.select_all),
+            _compactIconBtn(
+              icon: Icons.select_all,
+              tooltip: 'Select All',
               onPressed: () {
                 final tab = activeTab;
                 if (tab == null) return;
@@ -1420,30 +2049,30 @@ class _EditorHomePageState extends State<EditorHomePage> {
             ),
             _toolbarDivider(),
             // Grup 4: Indentasi
-            IconButton(
-              icon: const Icon(Icons.keyboard_tab),
+            _compactIconBtn(
+              icon: Icons.keyboard_tab,
               tooltip: 'Tab',
               onPressed: () => _insertText('    '),
             ),
             _toolbarDivider(),
             // Grup 5: Arah Kursor
-            IconButton(
-              icon: const Icon(Icons.keyboard_arrow_left),
+            _compactIconBtn(
+              icon: Icons.keyboard_arrow_left,
               tooltip: 'Kiri',
               onPressed: () => _moveCursor('left'),
             ),
-            IconButton(
-              icon: const Icon(Icons.keyboard_arrow_down),
+            _compactIconBtn(
+              icon: Icons.keyboard_arrow_down,
               tooltip: 'Bawah',
               onPressed: () => _moveCursor('down'),
             ),
-            IconButton(
-              icon: const Icon(Icons.keyboard_arrow_up),
+            _compactIconBtn(
+              icon: Icons.keyboard_arrow_up,
               tooltip: 'Atas',
               onPressed: () => _moveCursor('up'),
             ),
-            IconButton(
-              icon: const Icon(Icons.keyboard_arrow_right),
+            _compactIconBtn(
+              icon: Icons.keyboard_arrow_right,
               tooltip: 'Kanan',
               onPressed: () => _moveCursor('right'),
             ),
@@ -1452,6 +2081,7 @@ class _EditorHomePageState extends State<EditorHomePage> {
       ),
     );
   }
+
 
   List<FileSystemEntity> _listDirSorted(String dirPath) {
     final dir = Directory(dirPath);
@@ -1749,7 +2379,10 @@ class _EditorHomePageState extends State<EditorHomePage> {
                   minLines: 1,
                   maxLines: 3,
                   style: const TextStyle(fontSize: 12),
-                  onChanged: (_) => setState(() => currentMatchIdx = 0),
+                  onChanged: (_) {
+                    setState(() => currentMatchIdx = 0);
+                    _jumpToMatch(0, resetToFirst: true);
+                  },
                   decoration: const InputDecoration(
                     hintText: 'Find...',
                     isDense: true,
@@ -1771,6 +2404,7 @@ class _EditorHomePageState extends State<EditorHomePage> {
                       findCtrl.text = data.text!;
                       currentMatchIdx = 0;
                     });
+                    _jumpToMatch(0, resetToFirst: true);
                   }
                 },
               ),
@@ -2062,68 +2696,84 @@ class _EditorHomePageState extends State<EditorHomePage> {
   Widget build(BuildContext context) {
     return Scaffold(
       body: SafeArea(
-        child: Column(
-          children: [
-            _topBar(),
-            Expanded(
-              child: Row(
-                children: [
-                  if (showExplorer) _explorerPanel(),
-                  Expanded(
-                    child: Column(
-                      children: [
-                        if (tabs.isNotEmpty)
-                          Container(
-                            height: 38,
-                            color: const Color(0xFF252526),
-                            child: ListView.builder(
-                              scrollDirection: Axis.horizontal,
-                              itemCount: tabs.length,
-                              itemBuilder: (_, i) {
-                                final t = tabs[i];
-                                final selected = i == activeTabIndex;
-                                final (tabIcon, tabColor) = _getFileStyle(t.name);
-                                return Container(
-                                  color: selected
-                                      ? const Color(0xFF1E1E1E)
-                                      : const Color(0xFF2D2D30),
-                                  padding: const EdgeInsets.only(left: 10),
-                                  child: Row(
-                                    children: [
-                                      Icon(tabIcon, size: 14, color: tabColor),
-                                      const SizedBox(width: 5),
-                                      GestureDetector(
-                                        onTap: () =>
-                                            setState(() => activeTabIndex = i),
-                                        child: Text(
-                                          '${t.name}${t.isDirty ? ' *' : ''}',
-                                          style: TextStyle(
-                                            color: selected
-                                                ? Colors.white
-                                                : Colors.white60,
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            return Stack(
+              children: [
+                Column(
+                  children: [
+                    if (oneHandMode == 'off') ...[
+                      _topBar(),
+                      _bottomBar(),
+                    ],
+                    Expanded(
+                      child: Row(
+                        children: [
+                          if (showExplorer) _explorerPanel(),
+                          Expanded(
+                            child: Column(
+                              children: [
+                                if (tabs.isNotEmpty)
+                                  Container(
+                                    height: 38,
+                                    color: const Color(0xFF252526),
+                                    child: ListView.builder(
+                                      scrollDirection: Axis.horizontal,
+                                      itemCount: tabs.length,
+                                      itemBuilder: (_, i) {
+                                        final t = tabs[i];
+                                        final selected = i == activeTabIndex;
+                                        final (tabIcon, tabColor) =
+                                            _getFileStyle(t.name);
+                                        return Container(
+                                          color: selected
+                                              ? const Color(0xFF1E1E1E)
+                                              : const Color(0xFF2D2D30),
+                                          padding:
+                                              const EdgeInsets.only(left: 10),
+                                          child: Row(
+                                            children: [
+                                              Icon(tabIcon,
+                                                  size: 14, color: tabColor),
+                                              const SizedBox(width: 5),
+                                              GestureDetector(
+                                                onTap: () => setState(
+                                                    () => activeTabIndex = i),
+                                                child: Text(
+                                                  '${t.name}${t.isDirty ? ' *' : ''}',
+                                                  style: TextStyle(
+                                                    color: selected
+                                                        ? Colors.white
+                                                        : Colors.white60,
+                                                  ),
+                                                ),
+                                              ),
+                                              IconButton(
+                                                icon: const Icon(Icons.close,
+                                                    size: 14),
+                                                onPressed: () => _closeTab(i),
+                                              ),
+                                            ],
                                           ),
-                                        ),
-                                      ),
-                                      IconButton(
-                                        icon: const Icon(Icons.close, size: 14),
-                                        onPressed: () => _closeTab(i),
-                                      ),
-                                    ],
+                                        );
+                                      },
+                                    ),
                                   ),
-                                );
-                              },
+                                if (showFind && oneHandMode == 'off')
+                                  _findReplaceBar(),
+                                Expanded(child: _editorArea()),
+                              ],
                             ),
                           ),
-                        if (showFind) _findReplaceBar(),
-                        Expanded(child: _editorArea()),
-                      ],
+                        ],
+                      ),
                     ),
-                  ),
-                ],
-              ),
-            ),
-            _bottomBar(),
-          ],
+                  ],
+                ),
+                if (oneHandMode != 'off') _buildFloatingRadialMenu(constraints),
+              ],
+            );
+          },
         ),
       ),
     );
